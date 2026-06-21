@@ -15,62 +15,62 @@ import java.util.List;
 import java.util.Iterator;
 
 public class Main {
-    private static final List<String> BUILTINS = Arrays.asList("exit", "echo", "type", "pwd", "cd", "jobs", "complete", "history", "declare");
+    private static final List<String> INTERNAL_CMDS = Arrays.asList("exit", "echo", "type", "pwd", "cd", "jobs", "complete", "cmdHistory", "declare");
 
-    private static List<String> history = new ArrayList<>();
-    private static int lastAppendedIndex = 0;
+    private static List<String> cmdHistory = new ArrayList<>();
+    private static int newHistoryStartIdx = 0;
     
-    private static String getHistoryFilePath() {
+    private static String determineHistoryFileLocation() {
         String env = System.getenv("HISTFILE");
         if (env != null) return env;
         String home = System.getenv("HOME");
         if (home == null) home = System.getProperty("user.home");
-        return home + "/.shell_history";
+        return home + "/.shell_cmdHistory";
     }
 
-    private static void loadHistory(String file) {
+    private static void initializeHistory(String file) {
         try {
-            File f = new File(file != null ? file : getHistoryFilePath());
+            File f = new File(file != null ? file : determineHistoryFileLocation());
             if (f.exists()) {
-                history.addAll(Files.readAllLines(f.toPath()));
-                lastAppendedIndex = history.size();
+                cmdHistory.addAll(Files.readAllLines(f.toPath()));
+                newHistoryStartIdx = cmdHistory.size();
             }
         } catch (Exception e) {}
     }
 
-    private static void writeHistory(String file, boolean append) {
+    private static void persistHistoryToDisk(String file, boolean append) {
         try {
-            File f = new File(file != null ? file : getHistoryFilePath());
+            File f = new File(file != null ? file : determineHistoryFileLocation());
             if (!append) {
-                Files.write(f.toPath(), history);
-                lastAppendedIndex = history.size();
+                Files.write(f.toPath(), cmdHistory);
+                newHistoryStartIdx = cmdHistory.size();
             } else {
-                List<String> newEntries = history.subList(lastAppendedIndex, history.size());
+                List<String> newEntries = cmdHistory.subList(newHistoryStartIdx, cmdHistory.size());
                 Files.write(f.toPath(), newEntries, java.nio.file.StandardOpenOption.CREATE, java.nio.file.StandardOpenOption.APPEND);
-                lastAppendedIndex = history.size();
+                newHistoryStartIdx = cmdHistory.size();
             }
         } catch (Exception e) {}
     }
 
-    private static void appendHistory(String cmd) {
+    private static void addCmdToHistory(String cmd) {
         if (cmd == null || cmd.trim().isEmpty()) return;
-        history.add(cmd);
+        cmdHistory.add(cmd);
     }
 
-    static class CompletionSpec {
+    static class AutoCompleteSpec {
         String flag;
         String arg;
-        public CompletionSpec(String flag, String arg) {
+        public AutoCompleteSpec(String flag, String arg) {
             this.flag = flag;
             this.arg = arg;
         }
     }
 
-    private static java.util.Map<String, CompletionSpec> completions = new java.util.TreeMap<>();
-    private static java.util.Map<String, String> variables = new java.util.HashMap<>();
-    private static String currentDir = System.getenv("PWD") != null ? System.getenv("PWD") : System.getProperty("user.dir");
+    private static java.util.Map<String, AutoCompleteSpec> autoCompleteMap = new java.util.TreeMap<>();
+    private static java.util.Map<String, String> envVariables = new java.util.HashMap<>();
+    private static String workingDirectory = System.getenv("PWD") != null ? System.getenv("PWD") : System.getProperty("user.dir");
 
-    static class Job {
+    static class BackgroundJob {
         int id;
         Process process;
         String commandLine;
@@ -78,16 +78,16 @@ public class Main {
         long pid = -1;
     }
 
-    private static List<Job> jobsList = new ArrayList<>();
+    private static List<BackgroundJob> activeProcessJobs = new ArrayList<>();
 
-    static class Command {
+    static class ParsedCommand {
         List<String> args = new ArrayList<>();
         String stdoutFile;
         boolean appendStdout;
         String stderrFile;
         boolean appendStderr;
 
-        public Command(List<String> tokens) {
+        public ParsedCommand(List<String> tokens) {
             for (int i = 0; i < tokens.size(); i++) {
                 String token = tokens.get(i);
                 if (token.equals(">") || token.equals("1>")) {
@@ -138,7 +138,7 @@ public class Main {
         java.util.Set<String> matches = new java.util.TreeSet<>();
 
         if (isFirstWord) {
-            for (String b : BUILTINS) {
+            for (String b : INTERNAL_CMDS) {
                 if (b.startsWith(prefix)) matches.add(b);
             }
             String pathEnv = System.getenv("PATH");
@@ -158,7 +158,7 @@ public class Main {
                 }
             }
         } else {
-            List<String> inputTokens = parseLine(input);
+            List<String> inputTokens = tokenizeInput(input);
             String cmdName = inputTokens.isEmpty() ? "" : inputTokens.get(0);
             String precedingWord = "";
             if (input.endsWith(" ")) {
@@ -167,8 +167,8 @@ public class Main {
                 precedingWord = inputTokens.size() > 1 ? inputTokens.get(inputTokens.size() - 2) : cmdName;
             }
 
-            if (completions.containsKey(cmdName)) {
-                CompletionSpec spec = completions.get(cmdName);
+            if (autoCompleteMap.containsKey(cmdName)) {
+                AutoCompleteSpec spec = autoCompleteMap.get(cmdName);
                 if (spec.flag.equals("-W")) {
                     String[] words = spec.arg.split(" ");
                     for (String w : words) {
@@ -204,9 +204,9 @@ public class Main {
                     dirPath = dirPath.replaceFirst("~", System.getenv("HOME"));
                 }
                 File d = new File(dirPath);
-                searchDir = d.isAbsolute() ? d : new File(currentDir, dirPath);
+                searchDir = d.isAbsolute() ? d : new File(workingDirectory, dirPath);
             } else {
-                searchDir = new File(currentDir);
+                searchDir = new File(workingDirectory);
                 searchPrefix = prefix;
             }
 
@@ -270,7 +270,7 @@ public class Main {
     private static String readLine() throws Exception {
         StringBuilder sb = new StringBuilder();
         boolean lastWasTab = false;
-        int historyIndex = history.size();
+        int cmdHistoryIndex = cmdHistory.size();
         String currentLine = "";
         
         while (true) {
@@ -312,12 +312,12 @@ public class Main {
                 int c2 = System.in.read();
                 int c3 = System.in.read();
                 if (c2 == '[' && c3 == 'A') { 
-                    if (historyIndex > 0) {
-                        if (historyIndex == history.size()) {
+                    if (cmdHistoryIndex > 0) {
+                        if (cmdHistoryIndex == cmdHistory.size()) {
                             currentLine = sb.toString();
                         }
-                        historyIndex--;
-                        String histLine = history.get(historyIndex);
+                        cmdHistoryIndex--;
+                        String histLine = cmdHistory.get(cmdHistoryIndex);
                         System.out.print("\r\033[K$ " + histLine);
                         System.out.flush();
                         sb.setLength(0);
@@ -327,9 +327,9 @@ public class Main {
                         System.out.flush();
                     }
                 } else if (c2 == '[' && c3 == 'B') { 
-                    if (historyIndex < history.size()) {
-                        historyIndex++;
-                        String histLine = (historyIndex == history.size()) ? currentLine : history.get(historyIndex);
+                    if (cmdHistoryIndex < cmdHistory.size()) {
+                        cmdHistoryIndex++;
+                        String histLine = (cmdHistoryIndex == cmdHistory.size()) ? currentLine : cmdHistory.get(cmdHistoryIndex);
                         System.out.print("\r\033[K$ " + histLine);
                         System.out.flush();
                         sb.setLength(0);
@@ -345,22 +345,22 @@ public class Main {
 
     public static void main(String[] args) throws Exception {
         if (System.getenv("HISTFILE") != null) {
-            loadHistory(null);
+            initializeHistory(null);
         }
         Runtime.getRuntime().addShutdownHook(new Thread(() -> {
-            writeHistory(null, false);
+            persistHistoryToDisk(null, false);
         }));
         setRawMode();
         while (true) {
             try { Thread.sleep(20); } catch (Exception e) {}
             
-            Iterator<Job> it = jobsList.iterator();
+            Iterator<BackgroundJob> it = activeProcessJobs.iterator();
             while (it.hasNext()) {
-                Job job = it.next();
+                BackgroundJob job = it.next();
                 if (job.state.equals("Running") && (job.process == null || !job.process.isAlive())) {
                     job.state = "Done";
                     String displayCmd = job.commandLine + (job.state.equals("Running") ? " &" : "");
-                    System.out.println(String.format("[%d]%c  %-24s%s", job.id, getJobMarker(job), job.state, displayCmd));
+                    System.out.println(String.format("[%d]%c  %-24s%s", job.id, getBackgroundJobMarker(job), job.state, displayCmd));
                     it.remove();
                 }
             }
@@ -375,9 +375,9 @@ public class Main {
             if (line.isEmpty()) {
                 continue;
             }
-            appendHistory(line);
+            addCmdToHistory(line);
 
-            List<String> tokens = parseLine(line);
+            List<String> tokens = tokenizeInput(line);
             if (tokens.isEmpty()) continue;
 
             boolean background = false;
@@ -386,48 +386,48 @@ public class Main {
                 tokens.remove(tokens.size() - 1);
             }
 
-            List<Command> pipeStages = new ArrayList<>();
+            List<ParsedCommand> pipeStages = new ArrayList<>();
             List<String> currentTokens = new ArrayList<>();
             for (String t : tokens) {
                 if (t.equals("|")) {
-                    pipeStages.add(new Command(currentTokens));
+                    pipeStages.add(new ParsedCommand(currentTokens));
                     currentTokens = new ArrayList<>();
                 } else {
                     currentTokens.add(t);
                 }
             }
-            pipeStages.add(new Command(currentTokens));
+            pipeStages.add(new ParsedCommand(currentTokens));
 
             if (pipeStages.isEmpty() || pipeStages.get(0).args.isEmpty()) continue;
 
-            String fullCommandStr = String.join(" ", tokens);
+            String fullParsedCommandStr = String.join(" ", tokens);
             
             if (pipeStages.size() == 1 && !background) {
-                executeSingleCommand(pipeStages.get(0), System.in, System.out, System.err);
+                executeSingleParsedCommand(pipeStages.get(0), System.in, System.out, System.err);
             } else {
-                executePipeline(pipeStages, background, fullCommandStr);
+                handlePipedCommands(pipeStages, background, fullParsedCommandStr);
             }
         }
     }
 
-    private static void executePipeline(List<Command> pipeStages, boolean background, String fullCmdStr) {
+    private static void handlePipedCommands(List<ParsedCommand> pipeStages, boolean background, String fullCmdStr) {
         InputStream currentInput = System.in;
         List<Process> processesToWait = new ArrayList<>();
         Process lastProcess = null;
 
         for (int i = 0; i < pipeStages.size(); i++) {
-            Command cmd = pipeStages.get(i);
+            ParsedCommand cmd = pipeStages.get(i);
             boolean isLast = (i == pipeStages.size() - 1);
 
             if (cmd.args.isEmpty()) continue;
             String commandName = cmd.args.get(0);
 
-            if (BUILTINS.contains(commandName)) {
+            if (INTERNAL_CMDS.contains(commandName)) {
                 ByteArrayOutputStream baos = new ByteArrayOutputStream();
                 PrintStream outStream;
                 if (isLast && cmd.stdoutFile != null) {
                     try {
-                        File f = new File(Paths.get(currentDir).resolve(cmd.stdoutFile).toString());
+                        File f = new File(Paths.get(workingDirectory).resolve(cmd.stdoutFile).toString());
                         outStream = new PrintStream(new FileOutputStream(f, cmd.appendStdout));
                     } catch (Exception e) { outStream = new PrintStream(baos); }
                 } else if (isLast) {
@@ -439,12 +439,12 @@ public class Main {
                 PrintStream errStream = System.err;
                 if (cmd.stderrFile != null) {
                     try {
-                        File f = new File(Paths.get(currentDir).resolve(cmd.stderrFile).toString());
+                        File f = new File(Paths.get(workingDirectory).resolve(cmd.stderrFile).toString());
                         errStream = new PrintStream(new FileOutputStream(f, cmd.appendStderr));
                     } catch (Exception e) {}
                 }
 
-                executeBuiltin(cmd, outStream, errStream);
+                runInternalCmd(cmd, outStream, errStream);
 
                 if (currentInput != System.in) {
                     try { currentInput.close(); } catch (Exception e) {}
@@ -455,7 +455,7 @@ public class Main {
                 }
 
             } else {
-                String path = findInPath(commandName);
+                String path = resolveExecutable(commandName);
                 if (path == null) {
                     System.err.println(commandName + ": command not found");
                     return;
@@ -463,10 +463,10 @@ public class Main {
 
                 try {
                     ProcessBuilder pb = new ProcessBuilder(cmd.args);
-                    pb.directory(new File(currentDir));
+                    pb.directory(new File(workingDirectory));
 
                     if (cmd.stderrFile != null) {
-                        File f = new File(Paths.get(currentDir).resolve(cmd.stderrFile).toString());
+                        File f = new File(Paths.get(workingDirectory).resolve(cmd.stderrFile).toString());
                         if (cmd.appendStderr) pb.redirectError(ProcessBuilder.Redirect.appendTo(f));
                         else pb.redirectError(ProcessBuilder.Redirect.to(f));
                     } else {
@@ -475,7 +475,7 @@ public class Main {
 
                     if (isLast) {
                         if (cmd.stdoutFile != null) {
-                            File f = new File(Paths.get(currentDir).resolve(cmd.stdoutFile).toString());
+                            File f = new File(Paths.get(workingDirectory).resolve(cmd.stdoutFile).toString());
                             if (cmd.appendStdout) pb.redirectOutput(ProcessBuilder.Redirect.appendTo(f));
                             else pb.redirectOutput(ProcessBuilder.Redirect.to(f));
                         } else {
@@ -524,12 +524,12 @@ public class Main {
         }
 
         if (background) {
-            Job job = new Job();
-            job.id = getNextJobId();
+            BackgroundJob job = new BackgroundJob();
+            job.id = getNextBackgroundJobId();
             job.commandLine = fullCmdStr;
             job.process = lastProcess;
             job.pid = lastProcess != null ? lastProcess.pid() : -1;
-            jobsList.add(job);
+            activeProcessJobs.add(job);
             
             System.out.println("[" + job.id + "] " + job.pid);
         } else {
@@ -539,30 +539,30 @@ public class Main {
         }
     }
 
-    private static int getNextJobId() {
+    private static int getNextBackgroundJobId() {
         for (int i = 1; ; i++) {
             boolean used = false;
-            for (Job j : jobsList) {
+            for (BackgroundJob j : activeProcessJobs) {
                 if (j.id == i) { used = true; break; }
             }
             if (!used) return i;
         }
     }
 
-    private static char getJobMarker(Job job) {
-        if (jobsList.isEmpty()) return ' ';
-        if (jobsList.get(jobsList.size() - 1) == job) return '+';
-        if (jobsList.size() > 1 && jobsList.get(jobsList.size() - 2) == job) return '-';
+    private static char getBackgroundJobMarker(BackgroundJob job) {
+        if (activeProcessJobs.isEmpty()) return ' ';
+        if (activeProcessJobs.get(activeProcessJobs.size() - 1) == job) return '+';
+        if (activeProcessJobs.size() > 1 && activeProcessJobs.get(activeProcessJobs.size() - 2) == job) return '-';
         return ' ';
     }
 
-    private static void executeSingleCommand(Command cmd, InputStream in, PrintStream defaultOut, PrintStream defaultErr) {
+    private static void executeSingleParsedCommand(ParsedCommand cmd, InputStream in, PrintStream defaultOut, PrintStream defaultErr) {
         String commandName = cmd.args.get(0);
 
         PrintStream outStream = defaultOut;
         if (cmd.stdoutFile != null) {
             try {
-                File f = new File(Paths.get(currentDir).resolve(cmd.stdoutFile).toString());
+                File f = new File(Paths.get(workingDirectory).resolve(cmd.stdoutFile).toString());
                 outStream = new PrintStream(new FileOutputStream(f, cmd.appendStdout));
             } catch (Exception e) {}
         }
@@ -570,22 +570,22 @@ public class Main {
         PrintStream errStream = defaultErr;
         if (cmd.stderrFile != null) {
             try {
-                File f = new File(Paths.get(currentDir).resolve(cmd.stderrFile).toString());
+                File f = new File(Paths.get(workingDirectory).resolve(cmd.stderrFile).toString());
                 errStream = new PrintStream(new FileOutputStream(f, cmd.appendStderr));
             } catch (Exception e) {}
         }
 
-        if (BUILTINS.contains(commandName)) {
-            executeBuiltin(cmd, outStream, errStream);
+        if (INTERNAL_CMDS.contains(commandName)) {
+            runInternalCmd(cmd, outStream, errStream);
         } else {
-            String path = findInPath(commandName);
+            String path = resolveExecutable(commandName);
             if (path != null) {
                 try {
                     ProcessBuilder pb = new ProcessBuilder(cmd.args);
-                    pb.directory(new File(currentDir));
+                    pb.directory(new File(workingDirectory));
                     
                     if (cmd.stdoutFile != null) {
-                        File f = new File(Paths.get(currentDir).resolve(cmd.stdoutFile).toString());
+                        File f = new File(Paths.get(workingDirectory).resolve(cmd.stdoutFile).toString());
                         if (cmd.appendStdout) pb.redirectOutput(ProcessBuilder.Redirect.appendTo(f));
                         else pb.redirectOutput(ProcessBuilder.Redirect.to(f));
                     } else {
@@ -593,7 +593,7 @@ public class Main {
                     }
                     
                     if (cmd.stderrFile != null) {
-                        File f = new File(Paths.get(currentDir).resolve(cmd.stderrFile).toString());
+                        File f = new File(Paths.get(workingDirectory).resolve(cmd.stderrFile).toString());
                         if (cmd.appendStderr) pb.redirectError(ProcessBuilder.Redirect.appendTo(f));
                         else pb.redirectError(ProcessBuilder.Redirect.to(f));
                         } else {
@@ -612,7 +612,7 @@ public class Main {
         }
     }
 
-    private static void executeBuiltin(Command cmd, PrintStream outStream, PrintStream errStream) {
+    private static void runInternalCmd(ParsedCommand cmd, PrintStream outStream, PrintStream errStream) {
         String command = cmd.args.get(0);
         String[] parts = cmd.args.toArray(new String[0]);
 
@@ -630,7 +630,7 @@ public class Main {
         } else if (command.equals("echo")) {
             outStream.println(String.join(" ", Arrays.copyOfRange(parts, 1, parts.length)));
         } else if (command.equals("pwd")) {
-            outStream.println(currentDir);
+            outStream.println(workingDirectory);
         } else if (command.equals("cd")) {
             if (parts.length > 1) {
                 String target = parts[1];
@@ -640,11 +640,11 @@ public class Main {
                 }
                 Path newPath = Paths.get(target);
                 if (!newPath.isAbsolute()) {
-                    newPath = Paths.get(currentDir, target);
+                    newPath = Paths.get(workingDirectory, target);
                 }
                 newPath = newPath.normalize();
                 if (Files.isDirectory(newPath)) {
-                    currentDir = newPath.toString();
+                    workingDirectory = newPath.toString();
                 } else {
                     outStream.println("cd: " + parts[1] + ": No such file or directory");
                 }
@@ -652,10 +652,10 @@ public class Main {
         } else if (command.equals("type")) {
             if (parts.length > 1) {
                 String target = parts[1];
-                if (BUILTINS.contains(target)) {
+                if (INTERNAL_CMDS.contains(target)) {
                     outStream.println(target + " is a shell builtin");
                 } else {
-                    String path = findInPath(target);
+                    String path = resolveExecutable(target);
                     if (path != null) {
                         outStream.println(target + " is " + path);
                     } else {
@@ -665,28 +665,28 @@ public class Main {
             }
         } else if (command.equals("jobs")) {
             try { Thread.sleep(20); } catch (Exception e) {}
-            Iterator<Job> it = jobsList.iterator();
+            Iterator<BackgroundJob> it = activeProcessJobs.iterator();
             while (it.hasNext()) {
-                Job job = it.next();
+                BackgroundJob job = it.next();
                 if (job.state.equals("Running") && (job.process == null || !job.process.isAlive())) {
                     job.state = "Done";
                 }
                 String displayCmd = job.commandLine + (job.state.equals("Running") ? " &" : "");
-                outStream.println(String.format("[%d]%c  %-24s%s", job.id, getJobMarker(job), job.state, displayCmd));
+                outStream.println(String.format("[%d]%c  %-24s%s", job.id, getBackgroundJobMarker(job), job.state, displayCmd));
                 if (job.state.equals("Done")) {
                     it.remove();
                 }
             }
         } else if (command.equals("complete")) {
             if (parts.length == 1 || (parts.length == 2 && parts[1].equals("-p"))) {
-                for (java.util.Map.Entry<String, CompletionSpec> entry : completions.entrySet()) {
+                for (java.util.Map.Entry<String, AutoCompleteSpec> entry : autoCompleteMap.entrySet()) {
                     outStream.println("complete " + entry.getValue().flag + " '" + entry.getValue().arg + "' " + entry.getKey());
                 }
             } else if (parts.length >= 3 && parts[1].equals("-p")) {
                 for (int i = 2; i < parts.length; i++) {
                     String cmdName = parts[i];
-                    if (completions.containsKey(cmdName)) {
-                        CompletionSpec spec = completions.get(cmdName);
+                    if (autoCompleteMap.containsKey(cmdName)) {
+                        AutoCompleteSpec spec = autoCompleteMap.get(cmdName);
                         outStream.println("complete " + spec.flag + " '" + spec.arg + "' " + cmdName);
                     } else {
                         outStream.println("complete: " + cmdName + ": no completion specification");
@@ -695,8 +695,8 @@ public class Main {
             } else if (parts.length >= 3 && parts[1].equals("-r")) {
                 for (int i = 2; i < parts.length; i++) {
                     String cmdName = parts[i];
-                    if (completions.containsKey(cmdName)) {
-                        completions.remove(cmdName);
+                    if (autoCompleteMap.containsKey(cmdName)) {
+                        autoCompleteMap.remove(cmdName);
                     } else {
                         outStream.println("complete: " + cmdName + ": no completion specification");
                     }
@@ -705,31 +705,31 @@ public class Main {
                 String flag = parts[1];
                 String arg = parts[2];
                 for (int i = 3; i < parts.length; i++) {
-                    completions.put(parts[i], new CompletionSpec(flag, arg));
+                    autoCompleteMap.put(parts[i], new AutoCompleteSpec(flag, arg));
                 }
             }
-        } else if (command.equals("history")) {
+        } else if (command.equals("cmdHistory")) {
             if (parts.length > 1 && parts[1].startsWith("-")) {
                 String flag = parts[1];
                 String file = parts.length > 2 ? parts[2] : null;
                 if (flag.equals("-c")) {
-                    history.clear();
-                    lastAppendedIndex = 0;
+                    cmdHistory.clear();
+                    newHistoryStartIdx = 0;
                 } else if (flag.equals("-r")) {
-                    loadHistory(file);
+                    initializeHistory(file);
                 } else if (flag.equals("-w")) {
-                    writeHistory(file, false);
+                    persistHistoryToDisk(file, false);
                 } else if (flag.equals("-a")) {
-                    writeHistory(file, true);
+                    persistHistoryToDisk(file, true);
                 }
             } else {
-                int limit = history.size();
+                int limit = cmdHistory.size();
                 if (parts.length > 1) {
                     try { limit = Integer.parseInt(parts[1]); } catch (Exception e) {}
                 }
-                int start = Math.max(0, history.size() - limit);
-                for (int i = start; i < history.size(); i++) {
-                    outStream.println(String.format("%5d  %s", i + 1, history.get(i)));
+                int start = Math.max(0, cmdHistory.size() - limit);
+                for (int i = start; i < cmdHistory.size(); i++) {
+                    outStream.println(String.format("%5d  %s", i + 1, cmdHistory.get(i)));
                 }
             }
         } else if (command.equals("declare")) {
@@ -738,8 +738,8 @@ public class Main {
                     i++;
                     if (i < parts.length) {
                         String varName = parts[i];
-                        if (variables.containsKey(varName)) {
-                            outStream.println("declare -- " + varName + "=\"" + variables.get(varName) + "\"");
+                        if (envVariables.containsKey(varName)) {
+                            outStream.println("declare -- " + varName + "=\"" + envVariables.get(varName) + "\"");
                         } else {
                             outStream.println("declare: " + varName + ": not found");
                         }
@@ -749,7 +749,7 @@ public class Main {
                     String varName = split[0];
                     String value = split[1];
                     if (varName.matches("[a-zA-Z_][a-zA-Z0-9_]*")) {
-                        variables.put(varName, value);
+                        envVariables.put(varName, value);
                     } else {
                         outStream.println("declare: `" + parts[i] + "': not a valid identifier");
                     }
@@ -760,7 +760,7 @@ public class Main {
         errStream.flush();
     }
 
-    private static List<String> parseLine(String line) {
+    private static List<String> tokenizeInput(String line) {
         List<String> tokens = new ArrayList<>();
         StringBuilder sb = new StringBuilder();
         boolean inSingle = false;
@@ -791,7 +791,7 @@ public class Main {
                     int endIdx = line.indexOf('}', i + 2);
                     if (endIdx != -1) {
                         String varName = line.substring(i + 2, endIdx);
-                        String val = variables.getOrDefault(varName, "");
+                        String val = envVariables.getOrDefault(varName, "");
                         sb.append(val);
                         if (!val.isEmpty() || inDouble) inToken = true;
                         i = endIdx;
@@ -807,7 +807,7 @@ public class Main {
                     }
                     if (endIdx > i + 1) {
                         String varName = line.substring(i + 1, endIdx);
-                        String val = variables.getOrDefault(varName, "");
+                        String val = envVariables.getOrDefault(varName, "");
                         sb.append(val);
                         if (!val.isEmpty() || inDouble) inToken = true;
                         i = endIdx - 1;
@@ -861,7 +861,7 @@ public class Main {
         return tokens;
     }
 
-    private static String findInPath(String command) {
+    private static String resolveExecutable(String command) {
         String pathEnv = System.getenv("PATH");
         if (pathEnv == null) return null;
         String[] dirs = pathEnv.split(File.pathSeparator);
